@@ -20,7 +20,6 @@ https://bluebridge.mistercompanion.org
 - Per-controller output overrides
 - Turbo and macro configuration
 - Controller-specific settings
-- Firmware updates via USB
 - Device diagnostics and troubleshooting
 - Support for MC BlueBridge and MC BlueBridge Lite
 
