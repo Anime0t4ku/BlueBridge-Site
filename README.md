@@ -35,6 +35,8 @@ USB communication requires a browser that supports the Web Serial API, such as:
 - Opera (GX)
 - Compatible Chromium-based browsers
 
+Bluetooth communication requires a browser that supports the Web Bluetooth API, such as Google Chrome on Android, Chrome or Edge on desktop, or a Web Bluetooth browser such as Bluefy on iOS. The adapter is only visible over Bluetooth while no controller is connected.
+
 ## About This Repository
 
 This repository contains the source code for the MC BlueBridge web management interface. The adapter firmware is maintained separately.
