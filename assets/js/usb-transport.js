@@ -8,6 +8,7 @@ class BlueBridgeUSB {
     this.port = null; this.reader = null; this.writer = null; this.readTask = null;
     this.rx = ''; this.counter = 0; this.pending = new Map(); this.queue = Promise.resolve();
     this.closing = false; this.hello = {}; this.manualDisconnect = false; this.recovery = null; this.adapterId = ''; this.lastStatus = {};
+    this.transport = 'usb'; this.lastDevice = null; this.sendChain = Promise.resolve();
   }
   exclusive(work) {
     const result = this.queue.then(work); this.queue = result.catch(() => {}); return result;
@@ -15,17 +16,49 @@ class BlueBridgeUSB {
   async open(port, expectedId='') {
     if (this.port) await this.close();
     await port.open({baudRate:115200, bufferSize:65536});
-    this.port = port; this.closing = false; this.rx = '';
+    this.port = port; this.transport = 'usb'; this.closing = false; this.rx = ''; this.sendChain = Promise.resolve();
     try { await port.setSignals({dataTerminalReady:true, requestToSend:true}); } catch (_) {}
     this.writer = port.writable.getWriter(); this.reader = port.readable.getReader();
     this.readTask = this.readLoop(port, this.reader);
+    await this.greet(expectedId);
+    this.lastPort = port; this.lastDevice = null;
+    document.dispatchEvent(new Event('bluebridge-usb-change'));
+  }
+  async openBLE(device, expectedId='') {
+    if (this.port) await this.close();
+    const link = new BlueBridgeBLELink(device), decoder = new TextDecoder();
+    link.onData = bytes => { try { this.receive(decoder.decode(bytes,{stream:true})); } catch (error) { this.rx = ''; this.failPending(error); } };
+    link.onClose = () => this.linkClosed(link);
+    await link.open();
+    this.port = link; this.transport = 'ble'; this.closing = false; this.rx = ''; this.sendChain = Promise.resolve();
+    this.writer = {write:bytes => link.write(bytes)};
+    await this.greet(expectedId);
+    this.lastDevice = device; this.lastPort = null;
+    document.dispatchEvent(new Event('bluebridge-usb-change'));
+  }
+  async greet(expectedId) {
     try {
       this.hello = await this.json('HELLO');
       if (!BlueBridgeAdapter.identity(this.hello)) throw new Error('The selected device is not a compatible MC BlueBridge adapter');
     } catch (error) { await this.close(); throw error; }
     if(expectedId&&this.hello.adapter_id!==expectedId){await this.close();throw new Error('Select the same MC BlueBridge adapter to reconnect');}
     this.adapterId = this.hello.adapter_id || '';
-    this.lastPort = port;
+  }
+  receive(text) {
+    this.rx += text;
+    if (this.rx.length > 1024 * 1024) throw new Error('Invalid response from BlueBridge');
+    let end;
+    while ((end = this.rx.indexOf('\n')) >= 0) {
+      const line = this.rx.slice(0,end).replace(/\r$/,''); this.rx = this.rx.slice(end+1);
+      const match = /^BB1\|([^|]+)\|([^|]+)(?:\|([\s\S]*))?$/.exec(line);
+      if (match) this.pending.get(match[1])?.receive(match[2],match[3] || '');
+    }
+  }
+  linkClosed(link) {
+    if (this.port !== link || this.closing) return;
+    this.failPending(new Error('MC BlueBridge disconnected'));
+    this.port = null; this.writer = null; this.rx = '';
+    if(!this.manualDisconnect&&!this.reenumerating)usbError('The Bluetooth connection closed. MC BlueBridge can only be reached over Bluetooth while no controller is connected.');
     document.dispatchEvent(new Event('bluebridge-usb-change'));
   }
   async readLoop(port, reader) {
@@ -33,14 +66,7 @@ class BlueBridgeUSB {
     try {
       while (!this.closing && this.port === port) {
         const {value,done} = await reader.read(); if (done) break;
-        this.rx += decoder.decode(value,{stream:true});
-        if (this.rx.length > 1024 * 1024) throw new Error('Invalid response from BlueBridge');
-        let end;
-        while ((end = this.rx.indexOf('\n')) >= 0) {
-          const line = this.rx.slice(0,end).replace(/\r$/,''); this.rx = this.rx.slice(end+1);
-          const match = /^BB1\|([^|]+)\|([^|]+)(?:\|([\s\S]*))?$/.exec(line);
-          if (match) this.pending.get(match[1])?.receive(match[2],match[3] || '');
-        }
+        this.receive(decoder.decode(value,{stream:true}));
       }
     } catch (error) { this.failPending(error); }
     finally {
@@ -59,6 +85,12 @@ class BlueBridgeUSB {
   async close() {
     this.closing = true; this.failPending(new Error('MC BlueBridge disconnected'));
     const port = this.port;
+    if (this.transport === 'ble') {
+      this.port = null; this.writer = null; this.rx = '';
+      if (port) { try { await port.close(); } catch (_) {} }
+      document.dispatchEvent(new Event('bluebridge-usb-change'));
+      return;
+    }
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} }
     if (this.readTask) { try { await this.readTask; } catch (_) {} }
     if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
@@ -66,11 +98,14 @@ class BlueBridgeUSB {
     document.dispatchEvent(new Event('bluebridge-usb-change'));
   }
   request(command,args=[],timeout=2500,consume=null) {
-    if (!this.port || !this.writer) return Promise.reject(new Error('Connect your MC BlueBridge adapter via USB to continue'));
-    const id = String(++this.counter);
-    return new Promise((resolve,reject) => {
+    if (!this.port || !this.writer) return Promise.reject(new Error('Connect your MC BlueBridge adapter via USB or Bluetooth to continue'));
+    const id = String(++this.counter), ble = this.transport === 'ble';
+    // Bluetooth is slower and the adapter runs one Bluetooth command at a time: send in turn.
+    if (ble) timeout *= 3;
+    let send;
+    const response = new Promise((resolve,reject) => {
+      let timer;
       const finish = (error,value) => { clearTimeout(timer); this.pending.delete(id); error ? reject(error) : resolve(value); };
-      const timer = setTimeout(() => finish(new Error('BlueBridge did not respond')),timeout);
       this.pending.set(id,{reject:error=>finish(error),receive:(status,payload)=>{
         if(['HELLO','STATUS','MODE_GET','BT_DIAGNOSTICS','HID_DIAGNOSTICS','CONTROLLERS','BLOCKED_DEVICES'].includes(command)) recordUSBDiagnostic(this.adapterId,'rx','BB1|'+id+'|'+status+'|'+payload);
         try {
@@ -81,9 +116,17 @@ class BlueBridgeUSB {
         } catch (error) { finish(error); }
       }});
       const fields=['BB1',id,command,...args.map(x=>String(x).replace(/[\r\n]/g,' '))];
-      if(['HELLO','STATUS','MODE_GET','BT_DIAGNOSTICS','HID_DIAGNOSTICS','CONTROLLERS','BLOCKED_DEVICES'].includes(command)) recordUSBDiagnostic(this.adapterId,'tx',fields.join('|'));
-      this.writer.write(new TextEncoder().encode(fields.join('|')+'\n')).catch(error=>finish(error));
+      send = () => {
+        if (!this.pending.has(id)) return;
+        if (!this.writer) return finish(new Error('MC BlueBridge disconnected'));
+        timer = setTimeout(() => finish(new Error('BlueBridge did not respond')),timeout);
+        if(['HELLO','STATUS','MODE_GET','BT_DIAGNOSTICS','HID_DIAGNOSTICS','CONTROLLERS','BLOCKED_DEVICES'].includes(command)) recordUSBDiagnostic(this.adapterId,'tx',fields.join('|'));
+        this.writer.write(new TextEncoder().encode(fields.join('|')+'\n')).catch(error=>finish(error));
+      };
     });
+    if (ble) { const done = response.catch(() => {}); this.sendChain = this.sendChain.then(() => { send(); return done; }); }
+    else send();
+    return response;
   }
   async json(command,args=[]) {
     const payload=await this.request(command,args);
@@ -92,7 +135,9 @@ class BlueBridgeUSB {
   }
   async recoverConnection() {
     if(this.recovery)return this.recovery;
-    if(this.manualDisconnect||!this.lastPort)return;
+    // A Bluetooth link also closes on purpose when a controller connects: only the flows
+    // that restart the adapter reconnect it, through reconnectAdapter().
+    if(this.manualDisconnect||!this.lastPort||this.transport==='ble')return;
     this.reenumerating=true;
     document.dispatchEvent(new Event('bluebridge-usb-change'));
     this.recovery=(async()=>{
@@ -110,12 +155,12 @@ class BlueBridgeUSB {
   async status() {
     if(this.recovery)await this.recovery;
     for(let attempt=0;attempt<2;attempt++) {
-      if (!this.port) return {detected:false,connected:false,message:'Connect your MC BlueBridge adapter via USB to continue'};
+      if (!this.port) return {detected:false,connected:false,message:'Connect your MC BlueBridge adapter via USB or Bluetooth to continue'};
       try {
         const hello=await this.json('HELLO'),status=await this.json('STATUS');
         if(!BlueBridgeAdapter.identity(hello))throw new Error('The selected device is not a compatible MC BlueBridge adapter');
         this.hello=hello;
-        this.lastStatus={...status,hardware:hello.hardware,firmware_id:hello.firmware_id,edition:BlueBridgeAdapter.identity(hello)?.edition||'',max_remembered_controllers:hello.max_remembered_controllers??8,detected:true,port:'USB',serial:hello.adapter_id||'',usb_product:hello.adapter_name||'MC BlueBridge adapter',adapter_id:hello.adapter_id||'',adapter_name:hello.adapter_name||'MC BlueBridge adapter',adapter_custom_name:hello.adapter_custom_name||'',protocol:hello.protocol,config_schema:hello.config_schema,capabilities:hello.capabilities||{}};
+        this.lastStatus={...status,hardware:hello.hardware,firmware_id:hello.firmware_id,edition:BlueBridgeAdapter.identity(hello)?.edition||'',max_remembered_controllers:hello.max_remembered_controllers??8,detected:true,port:this.transport==='ble'?'Bluetooth':'USB',serial:hello.adapter_id||'',usb_product:hello.adapter_name||'MC BlueBridge adapter',adapter_id:hello.adapter_id||'',adapter_name:hello.adapter_name||'MC BlueBridge adapter',adapter_custom_name:hello.adapter_custom_name||'',protocol:hello.protocol,config_schema:hello.config_schema,capabilities:hello.capabilities||{}};
         for(const [capability,key,command] of [
           ['touch_mouse','touch_mouse','TOUCH_MOUSE_GET'],
           ['ds4_gyro','ds4_aim','DS4_AIM_GET'],
@@ -399,6 +444,16 @@ async function usbReenumeration(work) {
 }
 async function reconnectAdapter(timeout=12000) {
   const end=Date.now()+timeout,expectedId=usbBridge.adapterId;
+  if(usbBridge.lastDevice&&!usbBridge.lastPort){
+    while(Date.now()<end){
+      if(usbBridge.manualDisconnect)throw new Error('Bluetooth reconnect cancelled');
+      if(usbBridge.port)return;
+      try{await usbBridge.openBLE(usbBridge.lastDevice,expectedId);return;}catch(_) {}
+      await delay(500);
+    }
+    await browserStep('Reconnect MC BlueBridge','Make sure no controller is connected, then select the same MC BlueBridge adapter to continue.','Connect adapter',async()=>usbBridge.openBLE(await chooseBlueBridgeDevice(),expectedId));
+    return;
+  }
   while(Date.now()<end){
     if(usbBridge.manualDisconnect)throw new Error('USB reconnect cancelled');
     if(usbBridge.port)return;
