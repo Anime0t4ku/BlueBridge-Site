@@ -4,7 +4,7 @@ The official web-based management interface for **MC BlueBridge** and **MC BlueB
 
 MC BlueBridge is an open-source Bluetooth controller adapter built for the Raspberry Pi Pico 2 W and Pico W, designed to provide low-latency wireless controller connectivity.
 
-The web interface allows users to configure, manage and update their adapter directly from a compatible web browser, without installing additional software.
+The web interface allows users to configure and manage their adapter directly from a compatible web browser, without installing additional software.
 
 ## Live Website
 
