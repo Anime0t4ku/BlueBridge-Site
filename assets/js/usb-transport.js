@@ -247,7 +247,7 @@ async function dispatchBlueBridge(url,options={}) {
   const b=name=>Number(Boolean(payload[name]));
   const request=(command,...args)=>usbBridge.request(command,args);
   const json=(command,...args)=>usbBridge.json(command,args);
-  const result=(message='OK',extra={})=>({ok:true,type:'bluebridge',message,version:'1.5.0',...extra});
+  const result=(message='OK',extra={})=>({ok:true,type:'bluebridge',message,version:'1.6.0',...extra});
   if(BlueBridgeAdapter.isLite(usbBridge.hello)) {
     if(['/mode','/profile/tuning','/profile/macro','/controllers/output'].includes(path))
       throw new Error('This feature is not available on BlueBridge Lite');
